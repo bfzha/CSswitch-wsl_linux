@@ -52,7 +52,20 @@ jobs:
   # ---- macOS 桌面 app ----
   build-macos:
     needs: build-helper
-    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Apple Silicon (arm64) 原生构建
+          - target: aarch64-apple-darwin
+            artifact: CSSwitch-macOS-arm64
+            runner: macos-15
+          # Intel (x64) 原生构建。macos-13 已于 2025-10 退役，
+          # 现由 macOS 15 的 x86_64 镜像 macos-15-intel 承接 Intel 构建。
+          - target: x86_64-apple-darwin
+            artifact: CSSwitch-macOS-x64
+            runner: macos-15-intel
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
       - name: Download Linux Helper Assets
@@ -63,7 +76,7 @@ jobs:
           merge-multiple: true
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-apple-darwin
+          targets: ${{ matrix.target }}
       - uses: actions/setup-node@v4
         with:
           node-version: '20'
@@ -71,12 +84,12 @@ jobs:
         run: |
           cd desktop
           npm install
-          npx tauri build --target aarch64-apple-darwin --bundles dmg
+          npx tauri build --target ${{ matrix.target }} --bundles dmg
       - name: Upload DMG Installer
         uses: actions/upload-artifact@v4
         with:
-          name: CSSwitch-macOS-arm64
-          path: desktop/src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
+          name: ${{ matrix.artifact }}
+          path: desktop/src-tauri/target/${{ matrix.target }}/release/bundle/dmg/*.dmg
 
   # ---- Linux Helper ----
   build-helper:
@@ -165,6 +178,7 @@ jobs:
           files: |
             CSSwitch-Windows-*/*.exe
             CSSwitch-macOS-arm64/*.dmg
+            CSSwitch-macOS-x64/*.dmg
             csswitch-helper-*/*
           draft: false
           body_path: ${{ steps.release_notes.outputs.path }}
@@ -175,6 +189,7 @@ jobs:
           files: |
             CSSwitch-Windows-*/*.exe
             CSSwitch-macOS-arm64/*.dmg
+            CSSwitch-macOS-x64/*.dmg
             csswitch-helper-*/*
           draft: false
           generate_release_notes: true
