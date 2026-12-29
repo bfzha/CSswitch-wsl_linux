@@ -4,6 +4,162 @@
 
 > **约定**：已修问题从 [`docs/known-issues.md`](docs/known-issues.md)「毕业」到这里（发布即定稿）；未修/进行中留在 known-issues；硬 bug 的根因证据链存在 [`findings/`](findings/)。
 
+## [Unreleased]
+
+（暂无）
+
+## [0.3.6] — 2026-11-02
+
+> 主题：**沙箱端口被系统服务抢占的真因自愈**。v0.3.5 修了「端口被上次残留的 daemon 占着」，
+> 但**诊断错了占用者**：客户真机（Windows 中文用户名「梓昀」）里占着 8990 的是
+> **金山毒霸服务进程 `kxescore.exe /service kxescore`**（pid 4812）——普通权限
+> `Stop-Process` 直接「拒绝访问」。v0.3.5 一律提示「上次残留的 Claude Science 进程，
+> 请点全部停止」，对服务进程完全无效，把客户带偏了。本版认对人、说对话、自动绕开。
+
+### 修复 Fixed
+- **认错占用者 → 报错指向无效动作**：现在用 CIM 查出占端口进程的**名字与命令行**，
+  报错里点名是谁占的（例：`kxescore.exe /service kxescore`），并按占用者类型给建议：
+  - **系统服务 / 安全软件常驻进程**（命令行含 `/service`、kingsoft / 360 / huorong 等）
+    → 明确告诉你「普通权限无法结束，请退出该软件，或在高级设置里换一个沙箱端口」；
+  - **本程序上次残留的 Claude Science 进程** → 「点全部停止后重试」；
+  - **其它第三方程序** → 如实说明，不乱给建议。
+- **端口被外部程序占用 → 自动顺延，不必手工改**：起沙箱前发现端口被占（且不是自家进程），
+  自动往后找一个空闲端口（跳过 8765 真实实例、8000、以及代理端口），写回配置继续启动，
+  并在结果里告知「已改用端口 XXXX」。以前只能报错让人自己去设置里改。
+- **真因藏在 Science 自己的日志里，之前根本没读到**：端口冲突的原始报错写在
+  `~/.csswitch/sandbox/home/.claude-science/logs/server-*.log`，**stdout 里根本没有**。
+  早期实现只扫我们捕获的 stdout，所以永远只能报「探活超时」这种无信息量的错。
+  现在两处日志同时扫，真实原因（`port 8990 is held by live pid(s) …` /
+  `already in use by another app.`）会原样带出来。
+- **失败要快，不要白等 3 分钟**：启动器 stdout 出现 `exited before becoming ready` 即
+  立刻判定本次启动已失败并中止等待。实测端口被占时启动器 **26.3 秒**退出，
+  旧行为要干等满 180 秒才报错，客户观感是「一直停在启动中」。
+- **`netstat` 列下标错 → 「起前查端口」自愈从未生效**：真实列序是
+  `Proto | Local Address | Foreign Address | State | PID`，State 在下标 3、PID 在下标 4；
+  原实现查的是下标 2 / 3，**永远返回空列表**——于是「起之前先查端口」这条自愈路径
+  一次都没走到。已修，并用测试锁死列序。
+- **日志增量读取在有残留写者时会读出乱码**：上一版按字节偏移增量读日志；若残留 daemon
+  仍持有同一文件句柄，它会在高偏移写入，中间留下 NUL 空洞。现在改为**按本次启动标记**
+  截取（`tail_after_marker`），并主动跳过 NUL 空洞。
+- **中文用户名下的进程名/路径乱码**：客户 Windows 用户名是中文「梓昀」，PowerShell 默认
+  GBK 输出会把路径打乱，导致占用者识别失败。现在在 PowerShell 侧强制 UTF-8 输出。
+
+### 验证 Verified
+- 真机链路实测：本地用 Python 占用 8996 模拟毒霸占端口 → `claude-science.exe serve --detached`
+  的启动器 **26.3 秒**后退出并打印 `daemon … exited before becoming ready`（stdout 侧信号确认）；
+  端口冲突原文在 Science 自己的 `server-*.log` 里（server 日志侧信号确认）。
+- `cargo test --lib` 147 项通过（新增 6 项：`tail_after_marker` 只返回新增内容 /
+  遇 NUL 空洞停止、启动器放弃信号识别、占用者点名、端口顺延、
+  **活体测试**——真实 bind 一个端口断言能识别出外部占用者且**不会去 kill 它**、
+  `netstat` 列序锁定）。
+
+## [0.3.5] — 2026-11-01
+
+> 主题：**Windows 冷启动自愈 + 端口占用自愈**。v0.3.4 交付后，客户真机连续报「一键开始失败」，
+> 根因是两个独立问题叠加：Science 首次在沙箱里展开自己的运行时文件（约 124 MB）时被系统拒绝，
+> 以及**上一次运行残留的 daemon 占着沙箱端口**。后者才是「一直停在启动中」的真正原因。
+
+### 修复 Fixed
+- **沙箱端口被占用 → 一直停在「启动中」（客户真机主症状）**：上一次运行残留的 Claude Science
+  daemon（多为管理员身份起的）仍占着沙箱端口，新 daemon 前面**所有 boot 阶段都正常**
+  （MCP 连接器全连上），最后一步绑定端口失败退出。旧代码不认这条日志 → 白等满探活窗口才报
+  「探活超时」，看起来像卡死。现：① 认这条日志为致命错误，**立即**中止等待并报出占用 pid；
+  ② **起之前先查端口**，被占则先按 data-dir 停掉本沙箱的 daemon（`claude-science stop`），
+  仍占着且确认占用者是本沙箱进程（命令行含沙箱 data-dir）才强杀；占用者是别的程序则**绝不碰**，
+  如实报错并给出 pid。
+- **沙箱起后探活超时**：探活窗口从 20 秒改为 180 秒。实测 Science 在空沙箱里展开 runtime
+  约需 16 秒才监听端口——20 秒窗口刚好卡在边缘，慢一点的机器（磁盘慢、杀毒软件扫描）必然超时。
+  超时后不再无差别杀进程：先看日志内容判定是不是致命错误，是致命错误才按自愈流程走。
+  注意：`serve --detached` 的**启动器进程在 daemon 就绪后自己会退出**（真正的 daemon 是它派生的
+  `--_daemon-child`），因此**不能**用「父进程退出」判断 daemon 死了——那会把健康 daemon 误杀。
+  现按日志判定。
+- **半成品 runtime 目录导致每次启动都失败（自伤循环）**：Science 解压时先落到
+  `runtime/<ver>.tmp-<pid>-<ts>` 再改名到位；改名失败会留下残留，之后每次启动都在同一步失败。
+  现在失败时自动清理沙箱内的 `.tmp-*` 残留；命中解压类错误时进一步清掉整个 runtime 目录，
+  并把**真实安装目录**里已展开好的同一份 runtime 复制进沙箱，让 Science 跳过自己那次解压
+  （实测：runtime 已在位时启动几乎瞬时就绪）。真实目录**只读**，且只碰 `runtime/` 一个子目录——
+  `.oauth-tokens/`、`encryption.key`、`active-org.json`、`orgs/` 等凭证一律不读不拷（铁律 1/2）。
+  **端口占用不走这条自愈**——问题在占用者不在 runtime，清 runtime 没用。
+- **错误信息不诚实**：以前只报「探活超时」，用户看不到 Science 自己的真实报错。现在把
+  Science 的原始日志尾巴带出来，并区分「端口被占用」（给出 pid 与处置步骤）、
+  「Science 展开文件被系统拒绝」（提示关杀毒/用管理员跑一次）与「超时但没报错」三种情形。
+- **沙箱路径校验可被 `..` 绕过**（自查发现）：`Path::strip_prefix` 只按字面前缀匹配，
+  `home\..\..` 会被判成「在 home 之下」而实际指向沙箱外。现显式拒绝路径里的 `..` 分量。
+
+### 新增 Added
+- **可自定义 Python 解释器路径**：「高级设置」新增「Python 路径」输入框。自动探测在
+  「PATH 里没有 python / 只有商店 stub / conda 未激活」时仍可能失败，让用户直接填绝对路径最省事。
+  填了就优先用它（仍要 `--version` 验证通过才用）。
+- **Python 探测增强**：Unix 端除 `python3` 外也试 `python`，并枚举 conda 常见布局
+  （`~/anaconda3`、`~/miniconda3`、`~/miniforge3` 及各自 `envs/*/bin/python3`）；
+  Windows 端保持「遍历 PATH 全部同名候选 + 逐个 `--version` 验证」。
+- **报错文案引导**：缺少 Python 时提示会指出「可在高级设置里直接填写 python.exe 完整路径」。
+
+### 验证 Verified
+- 本机实测：空沙箱冷启动（runtime 需展开 124 MB）→ 16 秒就绪；预置 runtime 后 → 瞬时就绪。
+- `cargo test --lib` 141 项通过（新增 4 项：日志增量读取、`..` 路径拒绝、runtime 清理语义、
+  端口占用日志识别）。
+
+## [0.3.4] — 2026-11-01
+
+> 主题：**Windows 本地模式真机修复 + 沙箱登录自动化**。`52408e1` 加入 Windows 本地模式后从未在任何真机上验证过，
+> 本轮把它放到客户 Windows 机器上跑通，定位并修复 8 个问题。其中一条是铁律级：沙箱一直没能用上
+> 伪造登录，而是回退去读**用户真实凭证目录**。
+
+### 修复 Fixed
+- **沙箱根本没用上伪造登录（铁律级）**：`--data-dir` 只覆盖 `data_dir`，而 Science 的 `auth_dir`
+  （登录态所在）默认取 `os.homedir()/.claude-science`。Windows 上 `os.homedir()` 读 `USERPROFILE`，
+  而我们为不破坏 winsbx 护栏刻意不覆盖 `USERPROFILE`，于是 `auth_dir` 落到**真实凭证目录**——
+  沙箱里伪造的 `.oauth-tokens/*.enc` 根本不被读取，`/api/auth/status` 恒为未登录，用户看到登录页。
+  连带后果：真实目录里存在真实 token 时，Science 会**直接使用用户的真实账号运行**，违反铁律 1/2；
+  「Windows 上登录一次就行」这一现象的真实成因即在此。现写入 `config.toml` 用 `[paths] auth_dir`
+  把登录态钉回沙箱，并给 `serve` / `url` / `stop` 三处都补 `--config`。
+  真机验证：`/api/auth/status` 返回 `authenticated:true`（伪造身份 `virtual@localhost.invalid`），
+  浏览器点击 Sign in 后进入完整工作区。
+- **每 2.5 秒闪一个 DOS 窗口**：app 是 GUI 子系统程序，spawn 控制台子进程时未设 `CREATE_NO_WINDOW`，
+  Windows 会为其另开控制台窗口；而状态轮询每 2.5 秒跑一次 `claude-science status`，于是窗口按轮询节奏
+  反复闪现。19 处 spawn 统一加抑制。
+- **整机卡顿但 CPU/内存不高**：同源——每次 `CreateProcess` 都要过 Defender/杀软钩子并同步等待，
+  持续高频 spawn 累积成卡顿，而时间都花在等待上故 CPU/内存不高。现改为端口无响应时直接返回、
+  完全不 spawn 子进程，并对身份校验结果缓存 10 秒。真机验证：40 秒静置采样，子进程创建 0 次。
+- **窗口未响应、关不掉**：Tauri v2 的同步 command 跑在主线程，`status()` 内部无期限等待子进程时，
+  窗口停止重绘、连关闭消息都处理不了。现把 `status` / `stop_all` / `one_click_login` 改为 `async`，
+  子进程调用统一有界（5–8 秒上限）。
+- **并发轮询风暴**：`async` 化之后请求可并发进入，每次都会 spawn 一次子进程。现加单飞锁 + 前端
+  in-flight 开关，确保任意时刻只有一个身份校验在跑。
+- **装有 Python 却报「缺少解释器」**：`find_exe` 每个候选名只取 PATH 第一个命中，Windows Store 的
+  执行别名（`WindowsApps\python.exe`，静默退出）排在前面就把真解释器挡死。现改为遍历 PATH 全部
+  同名候选并逐个 `--version` 验证。
+- **「停止」谎报成功**：`claude-science stop` 退出码 0 不代表 daemon 已死（stale lockfile 时同样返回 0），
+  残留 daemon 会继续占端口导致下次启动报「端口被占用」。现停止后实测端口是否真的释放，未释放如实报错。
+- **把自己起的沙箱误判成冒名服务**：起沙箱后先探 `/health`、立刻查身份，中间无重试；daemon 尚未登记完时
+  会拿到 `running:false`，于是把自己刚起的沙箱杀掉并报「端口有服务响应但不是本沙箱 Science」。
+  现强身份确认绕过缓存重试 8 秒。
+- **每次启动都要手点一次 Sign in**：Science 的登录是一次性 nonce 的中转页（厂商的 CSRF 设计，
+  非 bug），此前每次启动都要用户手动点一下。本版由 app 自动完成：进程内取回 daemon 那张中转表单
+  （自行解析 `action` 与 hidden 值，不臆测路径），起一个**只监听回环、随机口、随机路径**的一次性
+  小服务发一页自动提交表单，让**系统浏览器**自行 POST → daemon 签发 `operon_auth`（HttpOnly）→
+  直达工作区。关键前提（均经逆向 Claude Science 0.1.50 的 daemon JS 确认）：nonce 只在 POST 时消费
+  （GET 只读校验）；该路由的 origin 白名单放行任意 `127.0.0.1`/`localhost` 端口且免 CSRF token；
+  cookie 不区分端口 → helper 页必须与目标**同主机**（`localhost` 与 `127.0.0.1` 是两个不同的站，
+  跨站会让 `SameSite=Strict` 的 cookie 丢在跳转里）。
+  铁律：helper 页只含一次性 nonce 与目标路径，**不含任何密钥**；非回环目标（远程模式）自动回落旧流程。
+
+### 新增 Added
+- **内置 Linux helper**：`desktop/src-tauri/helper-assets/` 此前只有 `.gitkeep`，而实测 v0.3.3 与 v0.8.4
+  两个 release 的资产里都没有 `csswitch-helper-linux-*`，WSL/远程模式必然下载失败。现将 WSL 编译出的
+  `csswitch-helper-linux-x86_64`（ELF 64-bit）随仓库分发，使 WSL 模式不再依赖 GitHub 下载。
+
+### 说明 Notes
+- 本轮全部结论均来自真机验证（客户 Windows 机器 + 本机沙箱复现），非静态推断。
+- 原「每次启动需手点一次 Sign in」已在本版自动化完成（见上），known-issues #13 随之毕业。
+- 交付前置：客户需**自行安装 Claude Science**（我们不分发 Anthropic 的专有软件，本 app 只驱动它的
+  CLI）与 **Python 3 正式版**（Windows 勿用 Microsoft Store 版，执行别名会静默退出）；本地模式
+  不需要 bash / WSL / node。macOS 包为 ad-hoc 签名、未公证，首次打开需右键→「打开」。
+- 上游 `SuperJJ007/CSSwitch` 已发布至 v0.8.4，且 README 声明「公开桌面包目前只支持 macOS Apple Silicon」，
+  其 Science runtime 中 `target_os = "windows"` 出现 0 次。本分支的 Windows 本地模式与 WSL 远程目标
+  是上游不具备的能力，两者暂无共同祖先，合并需按「移植」而非「合并」处理（详见 known-issues #14）。
+
 ## [0.3.3] — 2026-07-06
 
 > 主题：**跨平台桌面构建 + 远程 Linux Helper**。这一版把 CSSwitch 从 Apple Silicon 单平台包推进到 Windows x64 / Windows arm64 / macOS arm64 三类桌面安装包，并把远程 Linux helper 做成 x86_64 / aarch64 两个静态产物，方便在 Windows 桌面里一键准备远程服务器上的 Science 沙箱。版本同时补齐 GitHub Actions 发版矩阵和 macOS 编译回归，后续可以通过 `v*` tag 自动构建并发布。

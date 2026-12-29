@@ -166,3 +166,136 @@
 
 - **三大根因归类**（沿用 2026-07-03 分诊，`findings/2026-07-03-user-reported-bugs-triage.md`）：① 架构边界（claude.ai 服务端功能被 401 隔离）=#3/#5/#8/#9；② 模型端（DeepSeek 透传把 tool_use 吐成文本卡死）=#2/#6 最严重；③ 疑可修代理 bug=#4（输出一晃而过）/#12（自定义校验）/#1（梯子）。
 - **下一步优先级（2026-07-04 更新）**：~~先修 #9 模型选择器~~ **✅ #9 已实现 + 真机验证 + merge 进 main**。剩：① 补 README/About → 走 v0.3.2 发版（版本 bump/tag/dmg/Release）；② #12 校验部分（自定义 scratch 误判）待复现；③ Kimi/MiniMax 已就绪随 v0.3.2 一起发。
+
+## 13. ✅ 每次「一键开始」需手动点一次 Sign in（已随 v0.3.4 发布，已毕业）
+
+> **状态：已随 v0.3.4（2026-11-01）发布并毕业到 [`../CHANGELOG.md`](../CHANGELOG.md) 的 `[0.3.4]`。**
+> 该问题 2026-10-12 记录时「已知悉不修」，2026-11-01 改为自动化：app 自行取回 daemon 的中转表单，
+> 起一个只监听回环的一次性小服务发自动提交页，由**系统浏览器**完成 POST，登录全程零点击。
+> 机制说明保留，供日后若要改时参考。
+
+- **现象**：app 打开 `?nonce=...` 后，浏览器显示一个只有 "Sign in" 按钮的中转页，
+  用户必须手点一次才进入工作区；此后 `operon_auth` cookie 保持到 daemon 重启，故**每次启动点一次**。
+- **机制**（逆向 Science 0.1.50 确认）：nonce 的 GET 处理在检测到有效 bearer 时直接放行应用，
+  否则返回一个表单页，POST `/api/auth/nonce` 才会签发 `operon_auth`。这是厂商为避免 GET 建立会话
+  做的 CSRF 设计，非 bug。
+- **实际处置（v0.3.4 已做）**：绕过点击的方式不是硬闯 `SameSite=Strict`，而是**让 helper 页与目标同主机**——
+  `localhost` 与 `127.0.0.1` 在 cookie 语义里是两个不同的站，helper 页放在同一主机后，POST 与随后的
+  meta-refresh 跳转都属同站，`SameSite=Strict` 的 `operon_auth` 照常带上。
+  另两条前提（逆向 Claude Science 0.1.50 daemon JS 确认）：nonce 只在 POST 时消费（GET 只读校验），
+  故可跳过 GET 直接 POST；`/api/auth/nonce` 的 origin 白名单放行任意 `127.0.0.1`/`localhost` 端口且免 CSRF token。
+  实现见 `desktop/src-tauri/src/nonce_autologin.rs`。
+
+## 14. 本分支与上游 v0.8.4 无共同祖先，合并需按「移植」处理（2026-10-12 新记录）
+
+> **状态：✅ 已决策（2026-10-12）——选 1，继续维护本线。**
+>
+> 保留 Windows 本地模式与 WSL 远程目标，接受 Python 代理依赖与相对旧的上游架构；
+> 不做向上游 v0.8.4 的移植。代价与收益见下。
+> **随之接受的后果**：① 客户机器仍需装 Python（上游已用 Rust gateway 拔掉该依赖）；
+> ② 不再跟进上游的 Rust 化与 Science runtime 重构；③ 两条线继续分叉，跨边界的修复需各自处理。
+
+- **事实**：本仓库 `origin` 指向用户 fork `vennduan/CSswitch-wsl_linux`（0.3.3），
+  官方上游是 `SuperJJ007/CSSwitch`（已发布至 v0.8.4）。两者**无共同祖先**，不是 fork 关系。
+- **上游现状**：README 第 132 行声明「公开桌面包目前只支持 macOS Apple Silicon」，
+  其 `desktop/src-tauri/src/runtime/science.rs` 中 `target_os = "windows"` 出现 **0 次**；
+  且已移除 Python 代理（改为 Rust crate `desktop/gateway/`）与整个 `remote/`（wsl/ssh）。
+- **含义**：本分支的 Windows 本地模式与 WSL 远程目标是**上游不具备的能力**，本轮修复不构成重复劳动。
+  但上游在架构上已大幅演进（oauth_forge 1314→1664 行、前端 1453→2865 行、Science 逻辑拆入
+  `runtime/science.rs`），本分支底座偏旧。
+- **合并方式**：不是 merge，是把 Windows/WSL 层**移植**到新底座。移植时需保住上游 macOS 成熟路径，
+  并跟进其 oauth_forge 新增的 `auth_dir_fingerprint` 等逻辑。
+- **风险**：本轮 8 项修复均经真机验证，结论可直接复用（知道该修什么）；但代码本身需按新结构重写，
+  不可直接套用。
+
+## 15. ✅ Windows 冷启动「探活超时 / runtime 展开被拒」（已随 v0.3.5 发布，已毕业）
+
+> **状态：已随 v0.3.5（2026-11-01）发布并毕业到 [`../CHANGELOG.md`](../CHANGELOG.md) 的 `[0.3.5]`。**
+> 本条记录客户真机现象与根因链条，供日后若要改自愈策略时参考。
+
+- **现象**（客户真机，v0.3.4）：
+  1. 首次「一键开始」→ `Couldn't unpack the files Claude Science needs ... (EPERM: ... rename
+     '...runtime\0.1.50-release.tmp-<pid>-<ts>' -> '...runtime\0.1.50-release')`；
+  2. 改用管理员身份启动 → 解压成功，但随后报「沙箱起后探活超时（端口 8990）」；
+  3. 装 v0.3.5 后仍「一直停在启动中」（约 3 分钟后才报错）。
+- **根因链条**（三条独立因素叠加，逐条由日志确认）：
+  1. **探活窗口过短**：Science 首次在沙箱 data-dir 展开 kernel runtime（Windows 约 124 MB）后
+     才监听端口。本机实测冷启动需 16 秒，旧代码只等 20 秒 → 边缘超时；
+  2. **超时后乱杀 daemon**：旧逻辑在 20 秒到期时直接杀掉还在解压的 daemon，留下半成品
+     runtime 目录 → **之后每次启动都在同一步 rename 失败**（自伤循环，客户表现为「越试越坏」）；
+  3. **端口被上一次运行的孤儿 daemon 占着**（v0.3.5 现场日志实锤）：
+     `port 8990 is held by live pid(s) 4812 — not a stale listener, not reclaiming`
+     → `port 8990 is already in use by another app.`。新 daemon 的**所有 boot 阶段都正常**
+     （MCP 连接器全连上），最后一步绑定端口失败退出——旧代码不认这条日志，于是白等满探活窗口
+     → 表现为「一直停在启动中」。
+     > **⚠️ 2026-11-02 修正**：当时把 pid 4812 判成「客户用管理员身份跑过一次留下的 daemon」
+     > 是**错的**。客户 PowerShell 实证：`Get-CimInstance Win32_Process -Filter "ProcessId=4812"`
+     > → `"c:\program files (x86)\kingsoft\kingsoft antivirus\kxescore.exe" /service kxescore`，
+     > 且 `Stop-Process -Id 4812 -Force` → **拒绝访问**（系统服务，普通权限杀不掉）。
+     > 即占用者是**金山毒霸的常驻服务**，与本程序无关，也点不了「全部停止」。
+     > 详见 [16](#16-✅-沙箱端口被系统服务抢占的真因自愈已随-v036-发布已毕业)。
+- **处置（v0.3.5 已做）**：
+  - 探活窗口 180 秒；失败先看日志判定是否致命错误再决定杀不杀；
+  - **认端口占用日志为致命错误** → 立即中止等待并报出占用 pid（不再白等 3 分钟）；
+  - **起之前先查端口**：被占则先按 data-dir 停本沙箱 daemon，仍占着且确认是自家进程才强杀，
+    是别的程序则绝不碰、如实报错；
+  - 解压类错误：清 `.tmp-*` 残留 → 清整个 runtime → 从**真实安装目录**复制已展开好的
+    runtime 进沙箱（只读、只碰 `runtime/` 子目录），再重试一次。
+    **端口占用不走这条自愈**（问题在占用者，清 runtime 没用）。
+- **关键坑（易再犯）**：`serve --detached` 的**启动器进程在 daemon 就绪后自己会退出**
+  （真正的 daemon 是它派生的 `--_daemon-child`）。**不可**用「父进程退出」判断 daemon 死亡——
+  那会把健康 daemon 误杀。判定必须看 `/health` 或日志内容。
+
+## 16. ✅ 沙箱端口被系统服务抢占的真因自愈（已随 v0.3.6 发布，已毕业）
+
+> **状态：已随 v0.3.6（2026-11-02）发布并毕业到 [`../CHANGELOG.md`](../CHANGELOG.md) 的 `[0.3.6]`。**
+> 本条记录真因判定链与三条易再犯的坑。
+
+- **现象**（客户真机，v0.3.5，Windows 中文用户名「梓昀」）：
+  「一键开始」→ 一直停在启动中 → 约 3 分钟后报「沙箱起后探活超时（端口 8990，已等 180 秒）」。
+  客户 `sandbox.log` 里九次 daemon 启动，**每一次**都收尾于
+  `port 8990 is held by live pid(s) 4812 — not a stale listener, not reclaiming`。
+- **真因（客户 PowerShell 实证，v0.3.5 判错了）**：
+  ```
+  Get-NetTCPConnection -LocalPort 8990 -State Listen | Select-Object OwningProcess  → 4812
+  Get-CimInstance Win32_Process -Filter "ProcessId=4812" | Select-Object CommandLine
+    → "c:\program files (x86)\kingsoft\kingsoft antivirus\kxescore.exe" /service kxescore
+  Stop-Process -Id 4812 -Force  → 拒绝访问（系统服务，普通权限停不掉）
+  ```
+  占用者是**金山毒霸的常驻服务进程**，不是本程序的残留 daemon。
+  → 手动解法：**改沙箱端口**（高级设置里 8990 → 8991 之类空闲口），代理端口 18991 不动。
+- **三条易再犯的坑**（都已踩过）：
+  1. **日志源搞错**：端口冲突原文写在 Science 自己的
+     `~/.csswitch/sandbox/home/.claude-science/logs/server-*.log`，
+     **我们的 stdout 里根本没有**。只扫 stdout → 永远只能报「探活超时」这种无信息量的错。
+  2. **`netstat -ano` 列序**：真实是 `Proto | Local Address | Foreign Address | State | PID`
+     ——State 在**下标 3**、PID 在**下标 4**。查错列会让「起前查端口」自愈路径
+     **一次都走不到**（返回空列表 → 当成没占用）。已用测试锁死列序。
+  3. **`serve --detached` 的进程拓扑**：启动器进程在 daemon 就绪后**自己会退出**
+     （真 daemon 是它派生的 `--_daemon-child`）。**不可**用「父进程退出」判断 daemon 死亡。
+     失败信号只能来自：① `/health` 探活；② 启动器 stdout 的
+     `daemon … exited before becoming ready`（实测端口被占时 **26.3 秒**出现）；
+     ③ Science `server-*.log` 里的致命行。
+- **v0.3.6 处置**：
+  - 报错**点名占用者**（CIM 查 NAME/CMDLINE），并按类型分诊：系统服务/安全软件 →
+    「普通权限停不掉，请退出该软件或换端口」；自家残留 → 「点全部停止」；其它程序 → 如实说明。
+  - 端口被**外部**程序占时**自动顺延**到下一个空闲口（跳过 8765/8000/代理口），写回配置
+    并告知用户新端口，不必手工改。
+  - 只有确认占用者是**自家沙箱进程**（命令行含沙箱 data-dir）才 taskkill；
+    绝不误杀外部程序（有活体测试锁死这条）。
+  - 启动器给弃信号即**立刻**中止等待（秒级失败，不再干等 180 秒）。
+  - 日志增量改用**标记法**（`tail_after_marker`）：残留写者持有同一文件句柄会在高偏移写入、
+    中间留 NUL 空洞，按字节偏移增量读会读到乱码。
+  - PowerShell 侧强制 UTF-8 输出，兼容中文用户名/中文路径。
+
+## 17. Windows 换盘重装报错（信息不全，待客户补图）
+
+- **现象**（用户 2026-11-02 转述）：「我是安装到 D 盘的，我重新选择 C 盘安装出现了报错」，
+  并怀疑是「用户 Windows 是中文用户名」导致。**用户已叫停本机复现**（本机无法复现客户机环境）。
+- **现状**：**没有拿到任何报错文本/截图**，无法定位。本机 D:→C: 重装的复现尝试已按用户要求停止。
+- **待收集**：① 报错原文或截图；② 是安装器（NSIS）报错还是装完运行报错；
+  ③ 客户是否真用中文用户名（已知是「梓昀」）；④ 是否装了杀毒软件拦截写入。
+- **注意**：中文用户名本身**不是**已知风险点——当前代码里 Windows 路径处理已做 UTF-8 强制输出
+  （见 [16](#16-✅-沙箱端口被系统服务抢占的真因自愈已随-v036-发布已毕业)），
+  且沙箱路径固定在 `~/.csswitch/` 下，不随安装盘符变化。真正的变量更可能是
+  「旧盘残留 + 新盘权限/杀软拦截」。**待证据，不猜。**
